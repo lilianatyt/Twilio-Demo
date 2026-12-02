@@ -9,6 +9,7 @@ import unicodedata
 import httpx
 from fastapi import Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
+from openai import APIError, AsyncOpenAI
 from twilio.twiml.voice_response import Connect, VoiceResponse
 
 from main_bd import (
@@ -33,6 +34,31 @@ if not (CHARLIZE_CANAL_URL and CHARLIZE_API_KEY):
 
 MENSAJE_ERROR = "Perdón, tuve un problema con el sistema. ¿Me lo puede repetir?"
 DESPEDIDA = "que tenga buen dia"
+
+CHARLIZE_VAPI_URL = os.getenv("CHARLIZE_VAPI_URL")
+CHARLIZE_VAPI_TOKEN = os.getenv("CHARLIZE_VAPI_TOKEN")
+
+if not (CHARLIZE_VAPI_URL and CHARLIZE_VAPI_TOKEN):
+    print("[charlize-stream] Faltan CHARLIZE_VAPI_URL o CHARLIZE_VAPI_TOKEN en el .env")
+
+charlize_stream = AsyncOpenAI(
+    api_key=CHARLIZE_VAPI_TOKEN or "sin-token",
+    base_url=(CHARLIZE_VAPI_URL or "https://builder.charlizeonline.net/vapi/sin-agente").rstrip("/"),
+    timeout=60.0,
+    max_retries=0,
+)
+
+SALUDO = "Hola, gracias por llamar a Tacos y Tortas TYT. Soy Tito, ¿en qué le puedo ayudar?"
+MENSAJE_SIN_RESPUESTA = "Perdón, no tengo esa información. ¿Le puedo ayudar con otra cosa?"
+COLGAR = {
+    "type": "function",
+    "function": {
+        "name": "endCall",
+        "description": "Termina la llamada.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+ETIQUETA = re.compile(r"<\s*[A-Za-z_]+[^<>]*/\s*>")
 
 
 @app.post("/charlize/twiml")
@@ -149,6 +175,148 @@ async def charlize_ws(websocket: WebSocket):
                 print(f"[{call_sid}] Conversation Relay error: {data.get('description')}")
     except WebSocketDisconnect:
         print(f"[{call_sid}] Call ended (Charlize)")
+    finally:
+        if espera:
+            espera.cancel()
+
+
+@app.post("/charlize-stream/twiml")
+async def charlize_stream_twiml():
+    response = VoiceResponse()
+    connect = Connect()
+    connect.conversation_relay(
+        url=f"wss://{DOMAIN}/charlize-stream/ws",
+        language="es-MX",
+        welcomeGreeting=SALUDO,
+        ttsProvider="ElevenLabs",
+        voice="nmvA11Y688M5reLqDsVm-v4",
+        transcriptionProvider="Deepgram",
+        hints="TYT,Tacos y Tortas TYT,trompo,suadero,bistec,milanesa,limonada,jamaica",
+        interruptible="any",
+        preemptible="true",
+        **PERFILES[PERFIL],
+    )
+    response.append(connect)
+    response.hangup()
+    print(f"[charlize-stream twiml] perfil={PERFIL}")
+    return Response(content=str(response), media_type="text/xml")
+
+
+def segundos_para_decir(texto: str) -> float:
+    return min(8.0, 1.0 + 0.07 * len(texto))
+
+
+async def enviar_texto(websocket: WebSocket, texto: str, last: bool = False) -> None:
+    await websocket.send_text(json.dumps({"type": "text", "token": texto, "last": last}))
+
+
+async def responder_stream(websocket: WebSocket, call_sid: str | None, messages: list[dict]) -> tuple[str, bool]:
+    texto = ""
+    pendiente = ""
+    nombres_tools: dict[int, str] = {}
+    inicio = time.perf_counter()
+    primera = None
+    try:
+        stream = await charlize_stream.chat.completions.create(
+            model="charlize",
+            messages=messages,
+            tools=[COLGAR],
+            stream=True,
+            extra_body={"call": {"id": call_sid or "sin-callsid"}},
+        )
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            for tc in delta.tool_calls or []:
+                if tc.function and tc.function.name:
+                    nombres_tools[tc.index] = nombres_tools.get(tc.index, "") + tc.function.name
+            if delta.content:
+                if primera is None:
+                    primera = time.perf_counter() - inicio
+                pendiente = ETIQUETA.sub("", pendiente + delta.content)
+                corte = pendiente.rfind("<")
+                if corte != -1 and ">" not in pendiente[corte:]:
+                    parte, pendiente = pendiente[:corte], pendiente[corte:]
+                else:
+                    parte, pendiente = pendiente, ""
+                if parte:
+                    texto += parte
+                    await enviar_texto(websocket, parte)
+        parte = ETIQUETA.sub("", pendiente)
+        if parte:
+            texto += parte
+            await enviar_texto(websocket, parte)
+    except (APIError, httpx.HTTPError) as e:
+        print(f"[{call_sid}] Error con Charlize: {e!r}")
+        if not texto:
+            texto = MENSAJE_ERROR
+            await enviar_texto(websocket, texto)
+
+    colgar = "endCall" in nombres_tools.values()
+    texto = " ".join(texto.split())
+    if not texto and not colgar:
+        texto = MENSAJE_SIN_RESPUESTA
+        await enviar_texto(websocket, texto)
+    await enviar_texto(websocket, "", last=True)
+
+    total = time.perf_counter() - inicio
+    primera_txt = f"{primera:.2f}s" if primera is not None else "-"
+    print(f"[{call_sid}] Charlize primera palabra {primera_txt}, total {total:.2f}s")
+    return texto, colgar
+
+
+@app.websocket("/charlize-stream/ws")
+async def charlize_stream_ws(websocket: WebSocket):
+    await websocket.accept()
+    call_sid = None
+    messages: list[dict] = [{"role": "assistant", "content": SALUDO}]
+    espera: asyncio.Task | None = None
+    try:
+        while True:
+            data = json.loads(await websocket.receive_text())
+            tipo = data.get("type")
+
+            if tipo == "prompt" and espera:
+                espera.cancel()
+                espera = None
+
+            if tipo == "setup":
+                call_sid = data.get("callSid")
+                print(f"[{call_sid}] Call connected (Charlize stream)")
+
+            elif tipo == "prompt" and data.get("last"):
+                texto = data["voicePrompt"]
+                print(f"[{call_sid}] Caller: {texto}")
+                messages.append({"role": "user", "content": texto})
+                respuesta, colgar = await responder_stream(websocket, call_sid, messages)
+                if respuesta:
+                    messages.append({"role": "assistant", "content": respuesta})
+                    print(f"[{call_sid}] Tito: {respuesta}")
+                if colgar:
+                    print(f"[{call_sid}] Tito terminó la llamada")
+                    await asyncio.sleep(segundos_para_decir(respuesta))
+                    await websocket.send_text(json.dumps({
+                        "type": "end",
+                        "handoffData": json.dumps({"reasonCode": "fin-de-llamada"}),
+                    }))
+
+            elif tipo == "interrupt":
+                spoken = data.get("utteranceUntilInterrupt", "")
+                print(f"[{call_sid}] Interrupted after: '{spoken}'")
+                if messages and messages[-1]["role"] == "assistant":
+                    if spoken:
+                        messages[-1]["content"] = spoken
+                    else:
+                        messages.pop()
+                if espera:
+                    espera.cancel()
+                espera = asyncio.create_task(avisar_si_no_llega_texto(websocket, call_sid, messages))
+
+            elif tipo == "error":
+                print(f"[{call_sid}] Conversation Relay error: {data.get('description')}")
+    except (WebSocketDisconnect, RuntimeError):
+        print(f"[{call_sid}] Call ended (Charlize stream)")
     finally:
         if espera:
             espera.cancel()
