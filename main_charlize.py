@@ -35,6 +35,7 @@ if not (CHARLIZE_CANAL_URL and CHARLIZE_API_KEY):
 MENSAJE_ERROR = "Perdón, tuve un problema con el sistema. ¿Me lo puede repetir?"
 DESPEDIDA = "que tenga buen dia"
 
+CHARLIZE_MODO = os.getenv("CHARLIZE_MODO", "canal").strip().lower()
 CHARLIZE_VAPI_URL = os.getenv("CHARLIZE_VAPI_URL")
 CHARLIZE_VAPI_TOKEN = os.getenv("CHARLIZE_VAPI_TOKEN")
 
@@ -63,6 +64,8 @@ ETIQUETA = re.compile(r"<\s*[A-Za-z_]+[^<>]*/\s*>")
 
 @app.post("/charlize/twiml")
 async def charlize_twiml():
+    if CHARLIZE_MODO == "stream":
+        return await charlize_stream_twiml()
     response = VoiceResponse()
     connect = Connect()
     connect.conversation_relay(
